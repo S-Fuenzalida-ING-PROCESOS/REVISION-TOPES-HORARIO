@@ -860,6 +860,8 @@ function updateBannerNames() {
   let directFilled = 0;
   let localCopied = 0;
   let missing = 0;
+  const discrepancias = [];
+  const DISCREPANCIA_PROFESOR_BG = '#F8CBAD';
 
   fd.slice(1).forEach((row, r) => {
     const targetRow = r + 2;
@@ -888,7 +890,19 @@ function updateBannerNames() {
       localLcMap[[lc, secc].join('|')]
     ) : null;
 
-    const chosen = directRec || lcRec;
+    let chosen = directRec || lcRec;
+
+    // MAESTRO manda: si NRC POR PERIODO trae un profesor distinto al de
+    // MAESTRO (por RUT, o por nombre cuando falta el RUT), no se toca la fila.
+    if (chosen && currentName &&
+        !sameProfessor_(row[rutI], currentName, chosen.rut, chosen.prof)) {
+      discrepancias.push([
+        nrc, mat, cur, secc, '',
+        String(row[rutI] || '').trim(), currentName, chosen.rut, chosen.prof
+      ]);
+      tSheet.getRange(targetRow, nameI + 1).setBackground(DISCREPANCIA_PROFESOR_BG);
+      chosen = null;
+    }
 
     let changedThisRow = false;
 
@@ -943,6 +957,7 @@ function updateBannerNames() {
     }
   });
 
+  writeProfesorDiscrepancias_(LOCAL_PROFESORES_ING_SHEET_NAME, discrepancias);
   SpreadsheetApp.flush();
 
   ui.alert(
@@ -950,7 +965,9 @@ function updateBannerNames() {
     `• Match directo NRC/curso: ${directFilled}\n` +
     `• Match por LC/lista cruzada: ${lcFilled}\n` +
     `• Complementos copiados desde fila LC en PROFESORES_ING: ${localCopied}\n` +
-    `⚠️ Sin nombre encontrado: ${missing}`
+    `⚠️ Sin nombre encontrado: ${missing}\n` +
+    `⚠️ Profesor distinto en NRC POR PERIODO (se mantuvo MAESTRO, celda naranja): ${discrepancias.length}` +
+    (discrepancias.length ? `\n   Detalle en la hoja ${DISCREPANCIAS_PROFESOR_SHEET_NAME}.` : '')
   );
 }
 
@@ -1058,35 +1075,104 @@ function rowHasHorarioData_(row, mIdx, hdr, obsI) {
   return false;
 }
 
+function isCursoMandante_(row, mIdx) {
+  const i = mIdx['CURSO MANDANTE'];
+  return i != null && String(row[i] || '').trim().toUpperCase() === 'SI';
+}
+
 function buildMandanteHorarioSourceMap_(dataRows, mIdx, hdr, obsI) {
   const out = {};
 
   dataRows.forEach(row => {
-    const mandante = String(row[mIdx['CURSO MANDANTE']] || '').trim().toUpperCase();
-    if (mandante !== 'SI') return;
+    if (!isCursoMandante_(row, mIdx)) return;
 
     const key = getLinkedCourseKey_(row, mIdx);
     if (!key) return;
 
-    if (!rowHasHorarioData_(row, mIdx, hdr, obsI)) return;
-
-    // There should normally be one SI row per LC/connector/section.
-    // If there are duplicates, keep the first one to avoid unstable behavior.
-    if (!out[key]) out[key] = row;
+    // Debería existir una sola fila SI por LC / conector. Si hay duplicados,
+    // se prefiere la primera que tenga horario; si ninguna lo tiene, la primera.
+    const hasData = rowHasHorarioData_(row, mIdx, hdr, obsI);
+    const prev = out[key];
+    if (!prev || (!prev.hasData && hasData)) out[key] = { row, hasData };
   });
 
   return out;
 }
 
+// La fila MANDANTE = SI siempre manda. Toda fila no mandante que pertenezca a
+// una LC / conector con mandante toma de esa fila el horario, las evaluaciones,
+// los profesores y las columnas de programación, aunque en MAESTRO tenga datos
+// propios (que pueden estar desalineados). Solo si la LC no tiene fila SI se
+// usa la fila propia.
 function getHorarioSourceRow_(row, mandanteHorarioSourceMap, mIdx, hdr, obsI) {
-  if (rowHasHorarioData_(row, mIdx, hdr, obsI)) return row;
+  if (isCursoMandante_(row, mIdx)) return row;
 
   const key = getLinkedCourseKey_(row, mIdx);
-  if (key && mandanteHorarioSourceMap[key]) {
-    return mandanteHorarioSourceMap[key];
-  }
+  const rec = key ? mandanteHorarioSourceMap[key] : null;
+  return rec ? rec.row : row;
+}
 
-  return row;
+// ----------------------------------------------------------------------
+// HELPERS DISCREPANCIA DE PROFESOR (MAESTRO vs NRC POR PERIODO)
+// ----------------------------------------------------------------------
+
+// Compara RUT normalizados. Tolera que uno de los dos venga sin dígito verificador.
+function rutsMatch_(a, b) {
+  const x = normalizeRut_(a);
+  const y = normalizeRut_(b);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  return x.slice(0, -1) === y || y.slice(0, -1) === x;
+}
+
+function professorNameTokens_(name) {
+  return normalizeName(name)
+    .replace(/[^A-Z\s]/g, ' ')
+    .split(/\s+/)
+    .filter(t => t.length >= 3);
+}
+
+// true si ambos datos corresponden al mismo profesor.
+// Con RUT en ambos lados se decide por RUT. Si falta alguno, se comparan los
+// nombres (Banner suele usar otro orden/formato): se exige que compartan al
+// menos dos palabras, o todas si el nombre más corto tiene una sola.
+function sameProfessor_(rutA, nameA, rutB, nameB) {
+  if (normalizeRut_(rutA) && normalizeRut_(rutB)) return rutsMatch_(rutA, rutB);
+
+  const a = professorNameTokens_(nameA);
+  const b = new Set(professorNameTokens_(nameB));
+  if (!a.length || !b.size) return false;
+
+  const shared = new Set(a.filter(t => b.has(t))).size;
+  return shared >= Math.min(2, a.length, b.size);
+}
+
+const DISCREPANCIAS_PROFESOR_SHEET_NAME = 'DISCREPANCIAS_PROFESOR';
+
+// Reemplaza en la hoja DISCREPANCIAS_PROFESOR las filas del origen indicado
+// (HORARIO o PROFESORES_ING), dejando intactas las del otro origen.
+function writeProfesorDiscrepancias_(origen, rows) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const HEADER = [
+    'ORIGEN', 'NRC', 'MATERIA', 'CURSO', 'SECC.', 'TIPO',
+    'RUT MAESTRO', 'PROFESOR MAESTRO (SE MANTIENE)',
+    'RUT NRC POR PERIODO', 'PROFESOR NRC POR PERIODO (DESCARTADO)', 'FECHA REVISION'
+  ];
+
+  let sh = ss.getSheetByName(DISCREPANCIAS_PROFESOR_SHEET_NAME);
+  if (!sh) sh = ss.insertSheet(DISCREPANCIAS_PROFESOR_SHEET_NAME);
+
+  const existing = sh.getLastRow() > 1
+    ? sh.getRange(2, 1, sh.getLastRow() - 1, HEADER.length).getValues()
+    : [];
+  const keep = existing.filter(r => String(r[0] || '') !== origen);
+  const now = new Date();
+  const fresh = rows.map(r => [origen, ...r, now]);
+  const all = keep.concat(fresh);
+
+  sh.clearContents();
+  sh.getRange(1, 1, 1, HEADER.length).setValues([HEADER]).setFontWeight('bold');
+  if (all.length) sh.getRange(2, 1, all.length, HEADER.length).setValues(all);
 }
 
 
@@ -1172,10 +1258,22 @@ function createHorario() {
   const mandanteHorarioSourceMap = buildMandanteHorarioSourceMap_(dataRows, mIdx, hdr, obsI);
 
   const out    = [];
+  const outRuts = []; // RUT MAESTRO del profesor escrito en cada fila de out
   const colors = [];
+  let lcDesdeMandante = 0;      // filas no mandante que usan la fila SI
+  let lcSobrescritas = 0;       // de ellas, las que tenían datos propios distintos en MAESTRO
+  let lcMandanteSinHorario = 0; // filas no mandante cuyo mandante no tiene horario
 
   dataRows.forEach(row => {
     const scheduleRow = getHorarioSourceRow_(row, mandanteHorarioSourceMap, mIdx, hdr, obsI);
+    if (scheduleRow !== row) {
+      lcDesdeMandante++;
+      if (rowHasHorarioData_(row, mIdx, hdr, obsI)) lcSobrescritas++;
+      if (!rowHasHorarioData_(scheduleRow, mIdx, hdr, obsI)) lcMandanteSinHorario++;
+    }
+
+    const rut1    = profFields.rut1 >= 0 ? scheduleRow[profFields.rut1] : '';
+    const rutLabt = profFields.rutLabt >= 0 ? scheduleRow[profFields.rutLabt] : '';
 
     const area = row[mIdx['AREA']];
     const scheduleArea = scheduleRow[mIdx['AREA']];
@@ -1256,14 +1354,17 @@ function createHorario() {
         if (ini) fin = finCurso || classEnd;
 
         let profOut;
+        let profRut = rut1;
         if (tipo === 'CLAS') {
           profOut = mainProf;
         } else if (tipo === 'LAB/TALLER') {
           profOut = lab ? lab : (onlyLabtProgramado ? mainProf : '');
+          if (lab) profRut = rutLabt;
         } else {
           profOut = b1;
         }
 
+        outRuts.push(profRut);
         out.push([
           area,plan,nrc,liga,lc,mat,cursoOut,sec,tit,
           ...dayCells, ini,fin,'', tipo, profOut
@@ -1306,10 +1407,12 @@ function createHorario() {
         }
 
         let profOut2;
+        let profRut2 = rut1;
         if (tipo2 === 'CLAS') {
           profOut2 = mainProf;
         } else if (tipo2 === 'LAB/TALLER') {
           profOut2 = lab ? lab : (onlyLabtProgramado ? mainProf : '');
+          if (lab) profRut2 = rutLabt;
         } else {
           profOut2 = b1;
         }
@@ -1337,6 +1440,7 @@ function createHorario() {
         }
 
         colors.push({ row: tableHeaderRow + out.length + 1, color: bg });
+        outRuts.push(profRut2);
         // For PRBA / EXAM rows, both INICIO and FIN must be the evaluation date.
         out.push([
           area, plan, nrc, liga, lc, mat, cursoOut, sec, tit,
@@ -1357,44 +1461,75 @@ function createHorario() {
     horario.getRange(startRow, 7, out.length, 1).setNumberFormat('@');
   }
 
+  const resumenMandante =
+    `\n\nListas cruzadas (MANDANTE = SI manda):\n` +
+    `• Filas no mandante tomadas desde su mandante: ${lcDesdeMandante}\n` +
+    `• De ellas, con datos propios en MAESTRO que se ignoraron: ${lcSobrescritas}\n` +
+    `• De ellas, cuyo mandante no tiene horario en MAESTRO: ${lcMandanteSinHorario}`;
+
   const periodSheet = ss.getSheetByName('NRC POR PERIODO');
   if (!periodSheet) {
     normalizeHorarioDateColumns_(horario);
-    ui.alert('✅ HORARIO generado usando profesores desde MAESTRO. No se encontró la hoja NRC POR PERIODO, por lo que no se aplicó la sincronización complementaria de profesores.');
+    ui.alert('✅ HORARIO generado usando profesores desde MAESTRO. No se encontró la hoja NRC POR PERIODO, por lo que no se aplicó la sincronización complementaria de profesores.' + resumenMandante);
     return;
   }
 
   const pd2  = periodSheet.getDataRange().getValues();
   if (pd2.length < 2) {
     normalizeHorarioDateColumns_(horario);
-    ui.alert('✅ HORARIO generado usando profesores desde MAESTRO. La hoja NRC POR PERIODO no tiene datos para sincronización complementaria de profesores.');
+    ui.alert('✅ HORARIO generado usando profesores desde MAESTRO. La hoja NRC POR PERIODO no tiene datos para sincronización complementaria de profesores.' + resumenMandante);
     return;
   }
 
-  const pHdr = pd2[0].map(h => h.toString().toUpperCase());
-  const pIdx = {};
-  pHdr.forEach((h,i) => pIdx[h] = i);
+  const pIdxNorm2 = buildHeaderIndexNormalized_(pd2[0]);
+  const pNrcI2  = getFirstExistingIndex_(pIdxNorm2, ['NRC']);
+  const pProfI2 = getFirstExistingIndex_(pIdxNorm2, ['PROFESOR']);
+  const pRutI2  = getFirstExistingIndex_(pIdxNorm2, ['RUT PROFESOR']);
+  const pTipoI2 = getFirstExistingIndex_(pIdxNorm2, ['TIPO', 'TIPO DE REUNION', 'TIPO DE REUNIÓN']);
 
+  function periodoPriority_(tipo) {
+    const t = String(tipo || '').trim().toUpperCase();
+    if (t === 'CLAS') return 1;
+    if (t === 'AYUD') return 2;
+    if (t === 'LBEX' || t === 'LABT' || t === 'LAB/TALLER') return 3;
+    if (t === 'EXAM') return 4;
+    if (t === 'PRBA' || t === 'TARDE') return 5;
+    return 9;
+  }
+
+  // NRC -> { prof, rut } desde NRC POR PERIODO (Banner). Si un NRC tiene varias
+  // filas se prefiere la de CLAS, luego AYUD, etc.
   const profMap = {};
   const nrcSet  = new Set();
 
   pd2.slice(1).forEach(r => {
-    const nrcCell = r[pIdx['NRC']];
+    const nrcCell = pNrcI2 >= 0 ? r[pNrcI2] : '';
     if (nrcCell === '' || nrcCell == null) return;
     const key = String(nrcCell).trim();
     if (!key) return;
 
     nrcSet.add(key);
 
-    const prof   = r[pIdx['PROFESOR']];
+    const prof   = pProfI2 >= 0 ? r[pProfI2] : '';
     const profStr = prof == null ? '' : String(prof).trim();
-    if (profStr) profMap[key] = profStr;
+    if (!profStr) return;
+
+    const rec = {
+      prof: profStr,
+      rut: pRutI2 >= 0 ? String(r[pRutI2] || '').trim() : '',
+      priority: periodoPriority_(pTipoI2 >= 0 ? r[pTipoI2] : '')
+    };
+    const prev = profMap[key];
+    if (!prev || rec.priority < prev.priority) profMap[key] = rec;
   });
 
   const horarioBlock = getHorarioBlock_(horario);
   const hd   = horarioBlock.values;
   const hIdx = horarioBlock.idx;
   const profCol = hIdx['PROFESOR'] + 1;
+
+  const discrepancias = [];
+  let nombresBanner = 0;
 
   for (let i = 1; i < hd.length; i++) {
     const row = hd[i];
@@ -1403,20 +1538,36 @@ function createHorario() {
 
     const origRaw = row[hIdx['PROFESOR']];
     const origStr = String(origRaw || '').trim();
-    let [, suffix = ''] = origStr ? origStr.split('+') : ['',''];
+    let [mainOrig = '', suffix = ''] = origStr ? origStr.split('+') : ['',''];
+    mainOrig = String(mainOrig).trim();
 
     const tipoReu = String(row[hIdx['TIPO DE REUNION']] || '').toUpperCase();
 
     const hasNRC    = nrcSet.has(nrcKey);
     const mapped    = hasNRC ? profMap[nrcKey] : undefined;
-    const hasMapped = typeof mapped === 'string' && mapped.trim() !== '';
+    const hasMapped = !!(mapped && mapped.prof);
 
     if (hasMapped) {
-      if (tipoReu === 'LAB/TALLER') {
+      if (tipoReu === 'LAB/TALLER') continue;
+
+      // Las filas de HORARIO están en el mismo orden en que se construyó out.
+      const rutMaestro = outRuts[i - 1] || '';
+
+      // MAESTRO manda: el nombre de Banner solo se usa si MAESTRO no trae
+      // profesor o si se trata del mismo profesor (cambia solo el formato).
+      if (mainOrig && !sameProfessor_(rutMaestro, mainOrig, mapped.rut, mapped.prof)) {
+        discrepancias.push([
+          nrcKey,
+          row[hIdx['MATERIA']], row[hIdx['CURSO']], row[hIdx['SECC.']], tipoReu,
+          rutMaestro, mainOrig, mapped.rut, mapped.prof
+        ]);
         continue;
-      } else {
-        const newVal = mapped + (suffix ? '+' + suffix : '');
+      }
+
+      const newVal = mapped.prof + (suffix ? '+' + suffix : '');
+      if (newVal !== origStr) {
         horario.getRange(sheetRow, profCol).setValue(newVal);
+        nombresBanner++;
       }
     } else if (hasNRC) {
       horario.getRange(sheetRow, profCol).setBackground('#FFCCCC');
@@ -1425,8 +1576,16 @@ function createHorario() {
     }
   }
 
+  writeProfesorDiscrepancias_('HORARIO', discrepancias);
+
   normalizeHorarioDateColumns_(horario);
-  ui.alert('✅ HORARIO generado.');
+  ui.alert(
+    '✅ HORARIO generado.' + resumenMandante +
+    `\n\nProfesores (MAESTRO manda sobre NRC POR PERIODO):\n` +
+    `• Filas con nombre Banner aplicado (mismo profesor o MAESTRO vacío): ${nombresBanner}\n` +
+    `• Filas con profesor distinto en NRC POR PERIODO (se mantuvo MAESTRO): ${discrepancias.length}` +
+    (discrepancias.length ? `\n  Detalle en la hoja ${DISCREPANCIAS_PROFESOR_SHEET_NAME}.` : '')
+  );
 }
 
 function fillSalasHorario() {
