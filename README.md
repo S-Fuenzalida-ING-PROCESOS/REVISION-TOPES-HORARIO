@@ -62,6 +62,17 @@ URL no cambie.
 
 Repetir cada vez que haya un UG307 nuevo (se invalida el caché automáticamente).
 
+### 4b. Caso excepcional: Bases para el Estudio de Ingeniería (ING1400)
+El curso dura solo la primera semana y en MAESTRO queda en blanco. Sus bloques van
+en la hoja `HORARIO BASES ESTUDIO ING` del Sheet (mismo formato que `NRC POR PERIODO`:
+una fila por bloque, hora en la columna del día, `INICIO` y `FIN` con la fecha exacta, `TIPO`).
+- Importar el Excel del periodo con *Insertar hojas nuevas* (la hoja ya trae ese nombre),
+  o crearla vacía con Macros → Crear hoja HORARIO BASES ESTUDIO ING.
+- *Crear Horario* agrega esos bloques a `HORARIO`. Para esos NRC la hoja manda sobre los
+  bloques semanales de MAESTRO; AREA, PLAN y TITULO salen de MAESTRO.
+- Como el resto de las filas, toman de `NRC POR PERIODO` el nombre Banner del profesor
+  (*Crear Horario*) y la SALA (*Llenar Salas Horario*).
+
 ### 5. Horario y publicación
 Macros → Crear Horario → Llenar Salas Horario → Actualizar Salas Pruebas →
 **Publicar/Actualizar web**. Antes, *Diagnosticar* muestra si falta algo.

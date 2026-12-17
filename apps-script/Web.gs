@@ -1078,6 +1078,7 @@ function onOpen() {
     .addItem('Segundo Profe y Labt', 'syncSecondAndLabt')
     .addSeparator()
     .addItem('Crear/Actualizar Parámetros Horario', 'ensureParametrosHorarioSheet_')
+    .addItem('Crear hoja HORARIO BASES ESTUDIO ING', 'ensureHorarioBasesEstudioIngSheet')
     .addItem('Crear Horario', 'createHorario')
     .addItem('Llenar Salas Horario', 'fillSalasHorario')
     .addItem('Actualizar Salas Pruebas', 'updateSalasPruebas')

@@ -13,6 +13,10 @@
  *      · AREA = FACULTAD CEG → día anterior a su EXAM (sin EXAM, CLASS_END).
  *    Prioridad: fin propio por código > FACULTAD CEG > CLASS_END.
  *
+ * Caso excepcional ING1400 (Bases para el Estudio de Ingeniería, solo la
+ * primera semana): sus bloques se leen de la hoja HORARIO BASES ESTUDIO ING y
+ * se agregan a HORARIO (ver readHorarioBasesEstudioIng_).
+ *
  * Depende de funciones y constantes definidas en Web.gs
  * (getSourceSpreadsheetId_, getHorarioParams_, normalizeRut_,
  * isProgramarActive_, isOnlyLabtEffective_, normalizeHorarioDateColumns_,
@@ -1177,6 +1181,182 @@ function writeProfesorDiscrepancias_(origen, rows) {
 
 
 // ----------------------------------------------------------------------
+// HORARIO BASES ESTUDIO ING (caso excepcional: curso de una sola semana)
+// ----------------------------------------------------------------------
+//
+// ING1400 "Bases para el Estudio de Ingeniería" se dicta solo la primera
+// semana de clases y no cabe en la estructura semanal de MAESTRO (queda en
+// blanco). Sus bloques se leen desde la hoja HORARIO BASES ESTUDIO ING del
+// archivo de HORARIO (mismo formato que NRC POR PERIODO: una fila por bloque,
+// con el día, la hora y las fechas INICIO/FIN exactas) y se agregan a HORARIO.
+//
+// Reglas:
+//  - Para los NRC de esta hoja, la hoja manda: se descartan los bloques
+//    CLAS/AYUD/LAB que MAESTRO hubiera generado para ese NRC. Las PRBA/EXAM
+//    de MAESTRO se mantienen.
+//  - AREA y PLAN DE ESTUDIO salen de MAESTRO (por NRC). TITULO también, si
+//    MAESTRO lo trae (para que filtros y cursos homologables calcen); si no,
+//    el de la hoja. PROFESOR sale de la hoja; si está vacío, de MAESTRO.
+//  - Después, como cualquier fila de HORARIO, se le aplica lo de NRC POR
+//    PERIODO: nombre Banner del profesor (en createHorario) y SALA (en
+//    “Llenar Salas Horario”, que cruza NRC + tipo + día + hora + fechas).
+
+const BASES_ESTUDIO_ING_SHEET_NAME = 'HORARIO BASES ESTUDIO ING';
+const BASES_ESTUDIO_ING_HEADER = [
+  'NRC', 'CONECTOR  LIGA', 'LISTA CRUZADA', 'MATERIA', 'CURSO', 'SECC.', 'TITULO',
+  'LUNES', 'MARTES', 'MIERCOLES', 'JUEVES', 'VIERNES', 'INICIO', 'FIN', 'TIPO', 'PROFESOR'
+];
+
+// Crea la hoja con su encabezado si no existe (para llenarla a mano).
+function ensureHorarioBasesEstudioIngSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(BASES_ESTUDIO_ING_SHEET_NAME);
+  if (sh) {
+    SpreadsheetApp.getUi().alert(`La hoja “${BASES_ESTUDIO_ING_SHEET_NAME}” ya existe.`);
+    ss.setActiveSheet(sh);
+    return;
+  }
+  sh = ss.insertSheet(BASES_ESTUDIO_ING_SHEET_NAME);
+  sh.getRange(1, 1, 1, BASES_ESTUDIO_ING_HEADER.length)
+    .setValues([BASES_ESTUDIO_ING_HEADER])
+    .setFontWeight('bold');
+  sh.setFrozenRows(1);
+  sh.getRange('A:A').setNumberFormat('@');
+  sh.getRange('E:E').setNumberFormat('@');
+  sh.getRange('H:L').setNumberFormat('@');
+  sh.getRange('M:N').setNumberFormat('dd/mm/yyyy');
+  SpreadsheetApp.getUi().alert(
+    `✅ Hoja “${BASES_ESTUDIO_ING_SHEET_NAME}” creada.\n\n` +
+    'Una fila por bloque: hora en la columna del día (ej. 10:30-11:20), ' +
+    'INICIO y FIN con la fecha exacta, TIPO (CLAS, AYUD, LABT, PRBA, EXAM).'
+  );
+}
+
+// "10:30 -11:20" -> "10:30-11:20" (mismo formato que MAESTRO: sin cero inicial en la hora).
+function normalizeBasesTime_(s) {
+  const m = String(s == null ? '' : s).trim().match(/^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/);
+  if (!m) return String(s == null ? '' : s).replace(/\s+/g, '');
+  return `${Number(m[1])}:${m[2]}-${Number(m[3])}:${m[4]}`;
+}
+
+function normalizeNrcValue_(v) {
+  const s = String(v == null ? '' : v).trim();
+  if (/^\d+(\.0+)?$/.test(s)) return String(Number(s));
+  return s;
+}
+
+// Lee la hoja. Devuelve null si no existe; si existe, { rows, nrcs, warnings }.
+function readHorarioBasesEstudioIng_(ss, tz) {
+  const sh = ss.getSheetByName(BASES_ESTUDIO_ING_SHEET_NAME);
+  if (!sh) return null;
+
+  const values = sh.getDataRange().getValues();
+  const out = { rows: [], nrcs: new Set(), warnings: [] };
+  if (values.length < 2) return out;
+
+  // Encabezados sin tildes ni espacios dobles (MIÉRCOLES = MIERCOLES, CONECTOR  LIGA = CONECTOR LIGA).
+  const idx = {};
+  values[0].forEach((h, i) => {
+    const key = normalizeHeaderKey_(normalizeName(h));
+    if (key && !(key in idx)) idx[key] = i;
+  });
+  const col = (...names) => {
+    for (const n of names) {
+      const k = normalizeHeaderKey_(normalizeName(n));
+      if (k in idx) return idx[k];
+    }
+    return -1;
+  };
+
+  const c = {
+    nrc: col('NRC'),
+    liga: col('CONECTOR LIGA', 'CONECTOR DE LIGA'),
+    lc: col('LISTA CRUZADA', 'LC'),
+    materia: col('MATERIA'),
+    curso: col('CURSO'),
+    secc: col('SECC.', 'SECCIONES', 'SECC'),
+    titulo: col('TITULO'),
+    inicio: col('INICIO'),
+    fin: col('FIN'),
+    tipo: col('TIPO', 'TIPO DE REUNION'),
+    prof: col('PROFESOR')
+  };
+  const dayCols = ['LUNES', 'MARTES', 'MIERCOLES', 'JUEVES', 'VIERNES'].map(d => col(d));
+
+  const missing = [];
+  if (c.nrc < 0) missing.push('NRC');
+  if (c.inicio < 0) missing.push('INICIO');
+  if (c.fin < 0) missing.push('FIN');
+  if (c.tipo < 0) missing.push('TIPO');
+  if (dayCols.every(i => i < 0)) missing.push('LUNES…VIERNES');
+  if (missing.length) {
+    throw new Error(`Faltan columnas en la hoja ${BASES_ESTUDIO_ING_SHEET_NAME}: ${missing.join(', ')}.`);
+  }
+
+  const get = (row, i) => (i >= 0 ? row[i] : '');
+  const dayLabels = ['Lunes', 'Martes', 'Miercoles', 'Jueves', 'Viernes'];
+
+  for (let r = 1; r < values.length; r++) {
+    const row = values[r];
+    const nrc = normalizeNrcValue_(get(row, c.nrc));
+    if (!nrc) continue;
+    const fila = r + 1;
+
+    let tipo = String(get(row, c.tipo) || '').trim().toUpperCase();
+    if (tipo === 'LABT' || tipo === 'LAB') tipo = 'LAB/TALLER';
+    if (!tipo) tipo = 'CLAS';
+
+    const ini = parseDateFlexible_(get(row, c.inicio), tz);
+    const fin = parseDateFlexible_(get(row, c.fin), tz);
+    if (!ini || !fin) {
+      out.warnings.push(`Fila ${fila} (NRC ${nrc}): falta INICIO o FIN, se omitió.`);
+      continue;
+    }
+    if (fin.getTime() < ini.getTime()) {
+      out.warnings.push(`Fila ${fila} (NRC ${nrc}): FIN anterior a INICIO, se omitió.`);
+      continue;
+    }
+
+    let anyDay = false;
+    dayCols.forEach((ci, di) => {
+      const raw = get(row, ci);
+      if (raw === '' || raw == null) return;
+      anyDay = true;
+
+      // Bloque de un solo día: la columna debe ser el día de la semana de INICIO.
+      if (sameDay_(ini, fin) && ini.getDay() !== di + 1) {
+        out.warnings.push(
+          `Fila ${fila} (NRC ${nrc}): hora en ${dayLabels[di]} pero ` +
+          `${formatDateDDMMYYYY_(ini, tz)} no es ${dayLabels[di]}.`
+        );
+      }
+
+      out.rows.push({
+        nrc,
+        liga: String(get(row, c.liga) || '').trim(),
+        lc: String(get(row, c.lc) || '').trim(),
+        materia: get(row, c.materia),
+        curso: get(row, c.curso),
+        secc: get(row, c.secc),
+        titulo: get(row, c.titulo),
+        dayIndex: di,
+        time: normalizeBasesTime_(raw),
+        inicio: formatDateDDMMYYYY_(ini, tz),
+        fin: formatDateDDMMYYYY_(fin, tz),
+        tipo,
+        prof: normalizeName(String(get(row, c.prof) || '').trim())
+      });
+    });
+
+    if (!anyDay) out.warnings.push(`Fila ${fila} (NRC ${nrc}): sin hora en LUNES…VIERNES, se omitió.`);
+    else out.nrcs.add(nrc);
+  }
+
+  return out;
+}
+
+
+// ----------------------------------------------------------------------
 // CREATE HORARIO
 // ----------------------------------------------------------------------
 
@@ -1439,7 +1619,7 @@ function createHorario() {
           }
         }
 
-        colors.push({ row: tableHeaderRow + out.length + 1, color: bg });
+        colors.push({ index: out.length, color: bg });
         outRuts.push(profRut2);
         // For PRBA / EXAM rows, both INICIO and FIN must be the evaluation date.
         out.push([
@@ -1450,13 +1630,97 @@ function createHorario() {
     }
   });
 
+  // --- Caso excepcional: HORARIO BASES ESTUDIO ING -----------------------
+  let resumenBases = '';
+  const bases = readHorarioBasesEstudioIng_(ss, tz);
+  if (bases && bases.rows.length) {
+    // 1) Para esos NRC la hoja manda: fuera los bloques semanales de MAESTRO.
+    const recurrentes = new Set(['CLAS', 'AYUD', 'LAB/TALLER']);
+    const nrcCol = HEADER.indexOf('NRC');
+    const tipoCol = HEADER.indexOf('TIPO DE REUNION');
+    const keepOut = [], keepRuts = [], keepColors = [];
+    const colorByIndex = {};
+    colors.forEach(ci => { colorByIndex[ci.index] = ci.color; });
+    let descartadas = 0;
+    out.forEach((r, i) => {
+      const nrcKey = normalizeNrcValue_(r[nrcCol]);
+      if (bases.nrcs.has(nrcKey) && recurrentes.has(String(r[tipoCol] || '').toUpperCase())) {
+        descartadas++;
+        return;
+      }
+      if (colorByIndex[i]) keepColors.push({ index: keepOut.length, color: colorByIndex[i] });
+      keepOut.push(r);
+      keepRuts.push(outRuts[i]);
+    });
+    out.length = 0; out.push(...keepOut);
+    outRuts.length = 0; outRuts.push(...keepRuts);
+    colors.length = 0; colors.push(...keepColors);
+
+    // 2) Datos de MAESTRO por NRC (AREA, PLAN, TITULO y profesor de respaldo).
+    const maestroByNrc = {};
+    dataRows.forEach(row => {
+      const key = normalizeNrcValue_(row[mIdx['NRC']]);
+      if (!key || !bases.nrcs.has(key) || maestroByNrc[key]) return;
+      const sRow = getHorarioSourceRow_(row, mandanteHorarioSourceMap, mIdx, hdr, obsI);
+      const n1 = normalizeName(profFields.nombre1 >= 0 ? sRow[profFields.nombre1] : '');
+      const n2 = normalizeName(profFields.nombre2 >= 0 ? sRow[profFields.nombre2] : '');
+      maestroByNrc[key] = {
+        row,
+        prof: n1 + (n2 ? '+' + n2 : ''),
+        rut: profFields.rut1 >= 0 ? sRow[profFields.rut1] : ''
+      };
+    });
+
+    // 3) Agregar los bloques de la hoja.
+    const sinMaestro = new Set();
+    bases.rows.forEach(b => {
+      const m = maestroByNrc[b.nrc];
+      if (!m) sinMaestro.add(b.nrc);
+      const mRow = m ? m.row : null;
+      const mv = name => (mRow && mIdx[name] != null ? mRow[mIdx[name]] : '');
+
+      const split = splitCodigo('', b.materia || mv('MATERIA'), b.curso || mv('CURSO'));
+      const titulo = normalizeName(mv('TITULO')) || normalizeName(b.titulo);
+      const prof = b.prof || (m ? m.prof : '');
+      const profRut = b.prof ? '' : (m ? m.rut : '');
+
+      const dayCells = Array(5).fill('');
+      dayCells[b.dayIndex] = b.time;
+
+      let tag = b.tipo;
+      if (tag === 'PRBA') colors.push({ index: out.length, color: '#CCEEFF' });
+      else if (tag === 'EXAM') colors.push({ index: out.length, color: '#FCE4D6' });
+
+      const nrcOut = /^\d+$/.test(b.nrc) ? Number(b.nrc) : b.nrc;
+      outRuts.push(profRut);
+      out.push([
+        mv('AREA'), mv('PLAN DE ESTUDIO'), nrcOut,
+        b.liga || mv('CONECTOR DE LIGA') || '', b.lc || mv('LC') || '',
+        split.materia, split.curso ? "'" + split.curso : '',
+        b.secc !== '' && b.secc != null ? b.secc : mv('SECCIONES'),
+        titulo,
+        ...dayCells, b.inicio, b.fin, '', tag, prof
+      ]);
+    });
+
+    resumenBases =
+      `\n\n${BASES_ESTUDIO_ING_SHEET_NAME}:\n` +
+      `• Bloques agregados: ${bases.rows.length} (NRC ${[...bases.nrcs].join(', ')})\n` +
+      `• Bloques semanales de MAESTRO reemplazados: ${descartadas}` +
+      (sinMaestro.size ? `\n• ⚠️ NRC sin fila en MAESTRO (AREA/PLAN vacíos): ${[...sinMaestro].join(', ')}` : '') +
+      (bases.warnings.length ? `\n• ⚠️ Avisos:\n  ` + bases.warnings.join('\n  ') : '');
+  } else if (bases) {
+    resumenBases = `\n\n${BASES_ESTUDIO_ING_SHEET_NAME}: la hoja existe pero no tiene bloques válidos.` +
+      (bases.warnings.length ? `\n  ` + bases.warnings.join('\n  ') : '');
+  }
+
   if (out.length) {
     const startRow = tableHeaderRow + 1;
     horario.getRange(startRow, 1, out.length, HEADER.length)
            .setValues(out)
            .setBackgrounds(out.map(_ => Array(HEADER.length).fill(null)));
     colors.forEach(ci => {
-      horario.getRange(ci.row, 1, 1, HEADER.length).setBackground(ci.color);
+      horario.getRange(startRow + ci.index, 1, 1, HEADER.length).setBackground(ci.color);
     });
     horario.getRange(startRow, 7, out.length, 1).setNumberFormat('@');
   }
@@ -1465,7 +1729,8 @@ function createHorario() {
     `\n\nListas cruzadas (MANDANTE = SI manda):\n` +
     `• Filas no mandante tomadas desde su mandante: ${lcDesdeMandante}\n` +
     `• De ellas, con datos propios en MAESTRO que se ignoraron: ${lcSobrescritas}\n` +
-    `• De ellas, cuyo mandante no tiene horario en MAESTRO: ${lcMandanteSinHorario}`;
+    `• De ellas, cuyo mandante no tiene horario en MAESTRO: ${lcMandanteSinHorario}` +
+    resumenBases;
 
   const periodSheet = ss.getSheetByName('NRC POR PERIODO');
   if (!periodSheet) {
